@@ -1,0 +1,857 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Trace the Request — A Strapi Internals Adventure</title>
+<style>
+  /* ---------- Design tokens ----------
+     Subject: an HTTP request travelling down through Strapi's runtime.
+     Aesthetic: a network-diagnostic / packet-tracer console, not a fantasy tavern.
+     Palette: deep slate substrate, a single electric cyan = "the live request",
+     amber = caution/auth, a muted violet for the data depths.            */
+  :root{
+    --bg:#0c0f17;
+    --panel:#121622;
+    --panel-2:#161b2a;
+    --line:#243049;
+    --ink:#dfe6f3;
+    --ink-dim:#8b97b3;
+    --ink-faint:#566179;
+    --cyan:#36e0d4;      /* the request, alive */
+    --cyan-deep:#1b7d77;
+    --amber:#f5b14c;     /* auth / caution */
+    --violet:#9b8cff;    /* the data depths */
+    --rose:#ff6b8a;      /* dead ends / errors */
+    --green:#7ee787;     /* success / 200 */
+    --mono:"SFMono-Regular",ui-monospace,"Cascadia Code","JetBrains Mono",Menlo,Consolas,monospace;
+    --sans:"Inter",-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{
+    background:
+      radial-gradient(1200px 600px at 80% -10%, rgba(54,224,212,.06), transparent 60%),
+      radial-gradient(900px 500px at 0% 110%, rgba(155,140,255,.07), transparent 55%),
+      var(--bg);
+    color:var(--ink);
+    font-family:var(--sans);
+    line-height:1.6;
+    min-height:100vh;
+    -webkit-font-smoothing:antialiased;
+  }
+  ::selection{background:rgba(54,224,212,.3);color:#fff}
+
+  /* scanline texture, faint */
+  body::before{
+    content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
+    background:repeating-linear-gradient(0deg,rgba(255,255,255,.012) 0 1px,transparent 1px 3px);
+    mix-blend-mode:overlay;
+  }
+
+  .wrap{position:relative;z-index:1;max-width:1180px;margin:0 auto;padding:22px 20px 80px}
+
+  /* ---------- Header ---------- */
+  header{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;
+    border-bottom:1px solid var(--line);padding-bottom:16px;margin-bottom:22px}
+  .brand{display:flex;flex-direction:column;gap:2px}
+  .brand .eyebrow{font-family:var(--mono);font-size:11px;letter-spacing:.32em;text-transform:uppercase;color:var(--cyan)}
+  .brand h1{font-size:25px;margin:0;font-weight:650;letter-spacing:-.01em}
+  .brand h1 .req{color:var(--cyan)}
+  .brand .sub{font-family:var(--mono);font-size:12px;color:var(--ink-dim)}
+  .hud{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .chip{font-family:var(--mono);font-size:11px;color:var(--ink-dim);border:1px solid var(--line);
+    border-radius:999px;padding:5px 11px;background:var(--panel);white-space:nowrap}
+  .chip b{color:var(--ink)}
+  .chip.mode b{color:var(--amber)}
+  .chip.depth b{color:var(--violet)}
+
+  /* ---------- Layout ---------- */
+  .stage{display:grid;grid-template-columns:1fr 290px;gap:22px;align-items:start}
+  @media(max-width:880px){.stage{grid-template-columns:1fr}.map-panel{order:-1}}
+
+  /* ---------- Console / narrative ---------- */
+  .console{position:relative;z-index:2;min-width:0;background:linear-gradient(180deg,var(--panel),var(--panel-2));border:1px solid var(--line);
+    border-radius:14px;overflow:hidden;box-shadow:0 24px 60px -30px rgba(0,0,0,.8)}
+  .console-bar{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--line);
+    background:rgba(0,0,0,.18)}
+  .dot{width:10px;height:10px;border-radius:50%}
+  .dot.r{background:#ff5f56}.dot.y{background:#ffbd2e}.dot.g{background:#27c93f}
+  .console-bar .path{font-family:var(--mono);font-size:11.5px;color:var(--ink-dim);margin-left:6px}
+  .console-bar .path .seg{color:var(--cyan)}
+  .console-body{padding:26px 28px 30px;min-height:340px}
+
+  .stop-eyebrow{font-family:var(--mono);font-size:11px;letter-spacing:.28em;text-transform:uppercase;
+    color:var(--ink-dim);margin-bottom:10px;display:flex;gap:10px;align-items:center}
+  .stop-eyebrow .num{color:var(--cyan)}
+  .stop-eyebrow .layer-tag{color:var(--violet);border:1px solid var(--line);border-radius:4px;padding:2px 7px;font-size:10px;letter-spacing:.18em}
+  .stop-title{font-size:24px;font-weight:650;letter-spacing:-.01em;margin:0 0 16px}
+
+  .narr{font-size:15.5px;color:var(--ink);margin:0 0 14px}
+  .narr.dim{color:var(--ink-dim);font-size:14.5px}
+  .narr code,.tech code,li code{font-family:var(--mono);font-size:.86em;background:rgba(54,224,212,.09);
+    color:var(--cyan);padding:1.5px 6px;border-radius:5px;border:1px solid rgba(54,224,212,.16)}
+
+  /* technical aside block (Engineer-mode flavour, always present but styled as "inspect") */
+  .tech{border-left:2px solid var(--cyan-deep);background:rgba(54,224,212,.04);padding:13px 16px;
+    border-radius:0 8px 8px 0;margin:16px 0;font-family:var(--mono);font-size:12.5px;color:var(--ink-dim)}
+  .tech .t-label{color:var(--cyan);letter-spacing:.18em;text-transform:uppercase;font-size:10px;display:block;margin-bottom:7px}
+  .tech b{color:var(--ink)}
+  .tech .file{color:var(--violet)}
+
+  .pkt{font-family:var(--mono);font-size:12px;background:#0a0d15;border:1px solid var(--line);border-radius:8px;
+    padding:12px 14px;margin:14px 0;color:var(--ink-dim);white-space:pre-wrap;overflow-x:auto}
+  .pkt .k{color:var(--amber)}.pkt .v{color:var(--green)}.pkt .c{color:var(--ink-faint)}
+
+  /* ---------- Choices ---------- */
+  .prompt-label{font-family:var(--mono);font-size:11px;letter-spacing:.2em;text-transform:uppercase;
+    color:var(--ink-dim);margin:24px 0 12px;display:flex;align-items:center;gap:10px}
+  .prompt-label::before{content:"";flex:0 0 18px;height:1px;background:var(--cyan)}
+  .choices{display:flex;flex-direction:column;gap:10px}
+  .choice{display:flex;gap:13px;align-items:flex-start;text-align:left;width:100%;cursor:pointer;
+    background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:14px 16px;color:var(--ink);
+    font-family:var(--sans);font-size:14.5px;line-height:1.45;transition:border-color .16s,background .16s,transform .08s}
+  .choice:hover{border-color:var(--cyan-deep);background:#19202f}
+  .choice:active{transform:translateY(1px)}
+  .choice:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
+  .choice .key{font-family:var(--mono);font-size:12px;color:var(--cyan);border:1px solid var(--cyan-deep);
+    border-radius:6px;min-width:24px;height:24px;display:flex;align-items:center;justify-content:center;flex:0 0 auto;margin-top:1px}
+  .choice .ctext b{font-weight:600}
+  .choice .ctext .hint{display:block;color:var(--ink-dim);font-size:12.5px;margin-top:3px}
+  .choice.correct{border-color:var(--cyan)}
+  .choice.wrong{border-color:var(--rose)}
+
+  /* feedback after a choice */
+  .verdict{margin-top:18px;border-radius:11px;padding:15px 17px;font-size:14.5px;animation:rise .25s ease}
+  .verdict.ok{background:rgba(126,231,135,.07);border:1px solid rgba(126,231,135,.3)}
+  .verdict.no{background:rgba(255,107,138,.06);border:1px solid rgba(255,107,138,.3)}
+  .verdict .v-head{font-family:var(--mono);font-size:11px;letter-spacing:.2em;text-transform:uppercase;margin-bottom:7px}
+  .verdict.ok .v-head{color:var(--green)}
+  .verdict.no .v-head{color:var(--rose)}
+  .verdict p{margin:0 0 6px}
+  @keyframes rise{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+
+  .nav-row{display:flex;gap:10px;margin-top:22px;flex-wrap:wrap}
+  .btn{font-family:var(--mono);font-size:12.5px;letter-spacing:.06em;cursor:pointer;border-radius:9px;
+    padding:11px 18px;border:1px solid var(--line);background:var(--panel);color:var(--ink);
+    transition:border-color .16s,background .16s,transform .08s}
+  .btn:hover{border-color:var(--cyan-deep);background:#19202f}
+  .btn:active{transform:translateY(1px)}
+  .btn:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
+  .btn.go{background:linear-gradient(180deg,#1d4a47,#15302e);border-color:var(--cyan-deep);color:var(--cyan)}
+  .btn.go:hover{background:linear-gradient(180deg,#236460,#173a37)}
+  .btn.ghost{color:var(--ink-dim)}
+
+  /* ---------- Map / stack panel ---------- */
+  .map-panel{position:sticky;top:18px;z-index:1;display:flex;flex-direction:column;gap:14px}
+  .map{background:var(--panel);border:1px solid var(--line);border-radius:13px;padding:16px 14px}
+  .map h3{font-family:var(--mono);font-size:10.5px;letter-spacing:.24em;text-transform:uppercase;
+    color:var(--ink-dim);margin:0 0 14px;font-weight:600}
+  .stack{display:flex;flex-direction:column;gap:0;position:relative}
+  .layer{display:flex;align-items:center;gap:11px;padding:8px 6px;border-radius:7px;position:relative;transition:background .2s}
+  .layer .lz{font-family:var(--mono);font-size:10px;color:var(--ink-faint);width:18px;flex:0 0 auto}
+  .layer .ld{width:9px;height:9px;border-radius:50%;border:1.5px solid var(--line);flex:0 0 auto;background:var(--bg);transition:all .2s}
+  .layer .ln{font-size:12.5px;color:var(--ink-faint);transition:color .2s}
+  .layer .lsub{display:block;font-family:var(--mono);font-size:9.5px;color:var(--ink-faint);opacity:0}
+  .layer.visited .ld{background:var(--cyan-deep);border-color:var(--cyan-deep)}
+  .layer.visited .ln{color:var(--ink-dim)}
+  .layer.active{background:rgba(54,224,212,.07)}
+  .layer.active .ld{background:var(--cyan);border-color:var(--cyan);box-shadow:0 0 0 4px rgba(54,224,212,.18)}
+  .layer.active .ln{color:var(--cyan);font-weight:600}
+  .layer.active .lsub{opacity:1;color:var(--cyan-deep)}
+  /* connector line down the dots */
+  .stack::before{content:"";position:absolute;left:34.5px;top:14px;bottom:14px;width:1.5px;
+    background:linear-gradient(var(--cyan-deep),var(--line));opacity:.5}
+
+  .progress{background:var(--panel);border:1px solid var(--line);border-radius:13px;padding:15px}
+  .progress .pct{font-family:var(--mono);font-size:24px;color:var(--cyan);font-weight:600;letter-spacing:-.02em}
+  .progress .plabel{font-family:var(--mono);font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:var(--ink-dim);margin-top:2px}
+  .bar{height:5px;border-radius:3px;background:#0a0d15;border:1px solid var(--line);margin-top:11px;overflow:hidden}
+  .bar i{display:block;height:100%;background:linear-gradient(90deg,var(--cyan-deep),var(--cyan));width:0;transition:width .4s ease}
+  .score-line{font-family:var(--mono);font-size:11px;color:var(--ink-dim);margin-top:11px;display:flex;justify-content:space-between}
+  .score-line b{color:var(--ink)}
+
+  /* ---------- Title / start screen ---------- */
+  .screen{animation:fade .3s ease}
+  @keyframes fade{from{opacity:0}to{opacity:1}}
+  .start-card{text-align:center;padding:8px 4px 6px}
+  .start-card .glyph{font-family:var(--mono);color:var(--cyan);font-size:13px;letter-spacing:.1em;
+    white-space:pre;display:inline-block;text-align:left;margin:0 auto 22px;line-height:1.35;
+    text-shadow:0 0 18px rgba(54,224,212,.35)}
+  .start-card h2{font-size:27px;margin:0 0 8px;letter-spacing:-.015em}
+  .start-card p.lede{color:var(--ink-dim);font-size:15px;max-width:560px;margin:0 auto 26px}
+  .mode-grid{display:grid;grid-template-columns:1fr 1fr;gap:13px;max-width:560px;margin:0 auto}
+  @media(max-width:560px){.mode-grid{grid-template-columns:1fr}}
+  .mode-card{cursor:pointer;text-align:left;background:var(--panel);border:1px solid var(--line);border-radius:13px;
+    padding:18px 18px 16px;transition:border-color .16s,background .16s,transform .1s}
+  .mode-card:hover{border-color:var(--cyan-deep);background:#19202f;transform:translateY(-2px)}
+  .mode-card:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
+  .mode-card .mc-tag{font-family:var(--mono);font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:var(--cyan);margin-bottom:8px}
+  .mode-card.eng .mc-tag{color:var(--amber)}
+  .mode-card h4{margin:0 0 6px;font-size:17px}
+  .mode-card p{margin:0;font-size:13px;color:var(--ink-dim);line-height:1.5}
+
+  .legend{font-family:var(--mono);font-size:11px;color:var(--ink-faint);margin-top:24px;line-height:1.8}
+  .legend b{color:var(--ink-dim)}
+
+  /* ---------- Finish screen ---------- */
+  .finish{text-align:center;padding:10px 6px}
+  .finish .status{font-family:var(--mono);font-size:13px;letter-spacing:.2em;color:var(--green);margin-bottom:8px}
+  .finish h2{font-size:26px;margin:0 0 10px}
+  .finish .summary{color:var(--ink-dim);max-width:600px;margin:0 auto 24px;font-size:15px}
+  .recap{text-align:left;max-width:640px;margin:0 auto 26px;display:flex;flex-direction:column;gap:8px}
+  .recap .r-row{display:flex;gap:12px;align-items:baseline;font-size:13.5px;border-bottom:1px solid var(--line);padding-bottom:8px}
+  .recap .r-row .rn{font-family:var(--mono);color:var(--cyan);font-size:11px;flex:0 0 26px}
+  .recap .r-row .rt b{color:var(--ink)}
+  .recap .r-row .rt span{color:var(--ink-dim);display:block;font-size:12.5px}
+
+  footer{margin-top:30px;border-top:1px solid var(--line);padding-top:16px;font-family:var(--mono);
+    font-size:11px;color:var(--ink-faint);display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
+  footer a{color:var(--ink-dim)}
+  .hidden{display:none!important}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <span class="eyebrow">Strapi internals · packet tracer</span>
+      <h1>Trace the <span class="req">Request</span></h1>
+      <span class="sub" id="subline">GET /api/articles/abc123 · awaiting trace</span>
+    </div>
+    <div class="hud" id="hud">
+      <span class="chip mode">mode <b id="hud-mode">—</b></span>
+      <span class="chip depth">depth <b id="hud-depth">0</b>/9</span>
+      <span class="chip">accuracy <b id="hud-acc">100%</b></span>
+      <button class="btn ghost" id="restart" style="display:none">restart</button>
+    </div>
+  </header>
+
+  <!-- ============ START SCREEN ============ -->
+  <section id="start" class="screen">
+    <div class="console">
+      <div class="console-bar">
+        <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+        <span class="path">~/strapi · <span class="seg">trace --interactive</span></span>
+      </div>
+      <div class="console-body">
+        <div class="start-card">
+<span class="glyph">   ┌──────────┐        ┌──────────┐        ┌──────────┐
+   │  CLIENT  │ ─────▶ │  STRAPI  │ ─────▶ │    DB    │
+   └──────────┘  GET   └────┬─────┘        └──────────┘
+                            │ you are the request
+                            ▼ travelling down the stack</span>
+          <h2>You are an HTTP request.</h2>
+          <p class="lede">A client just fired <code>GET /api/articles/abc123</code> at a Strapi&nbsp;5 server.
+          That request is you. To reach the data and get back out, you must pass through every real layer of
+          Strapi's runtime — the Koa server, the middleware pipeline, the permissions engine, the Document Service,
+          and the database. Take a wrong turn and you'll learn exactly why a request would never go that way.</p>
+
+          <div class="mode-grid">
+            <button class="mode-card" id="mode-traveler">
+              <div class="mc-tag">Mode 01 · story</div>
+              <h4>Traveler</h4>
+              <p>Follow the journey as a story. Plain-language explanations of what each layer does and why you move on. Best for a first pass.</p>
+            </button>
+            <button class="mode-card eng" id="mode-engineer">
+              <div class="mc-tag">Mode 02 · technical</div>
+              <h4>Engineer</h4>
+              <p>Same route, real internals: class names, file paths, <code>strapi.db</code>, CASL abilities, Knex, transactions. Wrong turns cost accuracy.</p>
+            </button>
+          </div>
+
+          <div class="legend">
+            <b>the map on the right</b> tracks how deep you've travelled · <b>cyan</b> = you are here<br>
+            built from the Strapi DeepWiki architecture reference · Strapi v5 (indexed commit 1799b429)
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ GAME SCREEN ============ -->
+  <section id="game" class="screen hidden">
+    <div class="stage">
+      <div class="console">
+        <div class="console-bar">
+          <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+          <span class="path" id="crumb">~/strapi · <span class="seg">trace</span></span>
+        </div>
+        <div class="console-body" id="stop-body"><!-- filled by JS --></div>
+      </div>
+
+      <aside class="map-panel">
+        <div class="map">
+          <h3>Request stack</h3>
+          <div class="stack" id="stack"><!-- filled by JS --></div>
+        </div>
+        <div class="progress">
+          <div class="pct" id="pct">0%</div>
+          <div class="plabel">trace complete</div>
+          <div class="bar"><i id="bar"></i></div>
+          <div class="score-line"><span>correct turns</span><b id="sc-correct">0</b></div>
+          <div class="score-line"><span>wrong turns</span><b id="sc-wrong">0</b></div>
+        </div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- ============ FINISH SCREEN ============ -->
+  <section id="finish-screen" class="screen hidden">
+    <div class="console">
+      <div class="console-bar">
+        <span class="dot r"></span><span class="dot y"></span><span class="dot g"></span>
+        <span class="path">~/strapi · <span class="seg">trace --complete</span></span>
+      </div>
+      <div class="console-body">
+        <div class="finish">
+          <div class="status" id="finish-status">● 200 OK · response delivered</div>
+          <h2 id="finish-title">You made it back out.</h2>
+          <p class="summary" id="finish-summary"></p>
+          <div class="recap" id="recap"></div>
+          <div class="nav-row" style="justify-content:center">
+            <button class="btn go" id="finish-replay">trace again</button>
+            <button class="btn" id="finish-switch">switch mode</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <span>Trace the Request · a learning game for Strapi internals</span>
+    <span>source: Strapi DeepWiki · architecture reference</span>
+  </footer>
+</div>
+
+<script>
+/* =========================================================================
+   STACK LAYERS — shown on the right map. Order = how deep the request goes.
+   ========================================================================= */
+const LAYERS = [
+  {id:"client",  name:"Client / network",      sub:"GET /api/articles/abc123"},
+  {id:"boot",    name:"Strapi instance",       sub:"global.strapi · Container"},
+  {id:"server",  name:"Koa HTTP server",       sub:"StrapiServer · :1337"},
+  {id:"mw",      name:"Middleware pipeline",   sub:"cors · body · auth"},
+  {id:"auth",    name:"Permissions engine",    sub:"CASL ability · verify()"},
+  {id:"route",   name:"Router → controller",  sub:"route → handler"},
+  {id:"doc",     name:"Document Service",      sub:"strapi.documents()"},
+  {id:"db",      name:"Database layer",        sub:"@strapi/database · Knex"},
+  {id:"out",     name:"Sanitize → response",  sub:"sanitizeOutput · 200"},
+];
+
+/* =========================================================================
+   STOPS — the guided trace. Each stop maps to one architectural layer.
+   `choices`: one is correct (advances). Wrong ones teach, then let you retry.
+   `traveler` / `engineer` give mode-specific narration depth.
+   Optional `tech`, `pkt` blocks add real internals (shown in both modes,
+   but Engineer mode leans on them; Traveler still benefits).
+   ========================================================================= */
+const STOPS = [
+  /* 0 — CLIENT / ENTRY ---------------------------------------------------*/
+  {
+    layer:"client",
+    eyebrow:"Entry point",
+    title:"A request is born",
+    traveler:`You are an HTTP request. Somewhere a browser called <code>GET /api/articles/abc123</code>.
+      You carry a method, a path, and an <code>Authorization</code> header. Your goal: reach the article,
+      and return a clean JSON response. First you have to find your way <em>into</em> Strapi at all.`,
+    engineer:`You're an HTTP <code>GET /api/articles/abc123</code> with a bearer token in the
+      <code>Authorization</code> header. The <code>/api</code> prefix is the Content API namespace —
+      public-facing routes, distinct from the <code>/admin</code> API the admin panel uses. Where do you actually land first?`,
+    pkt:`<span class="c"># you, on the wire</span>\nGET /api/articles/abc123 HTTP/1.1\n<span class="k">Host</span>: <span class="v">localhost:1337</span>\n<span class="k">Authorization</span>: <span class="v">Bearer eyJhbGciOi...</span>`,
+    question:"What is the first thing inside Strapi that receives you?",
+    choices:[
+      {t:"The <b>Koa HTTP server</b>", h:"Strapi wraps a Koa app that binds the port and accepts the socket.", correct:true,
+       ok:`Right. Strapi's HTTP layer is built on <b>Koa.js</b>. The <code>StrapiServer</code> wraps Koa's <code>app</code>,
+           binds <code>host</code>/<code>port</code> (default <code>0.0.0.0:1337</code>), and is what actually accepts your connection.`},
+      {t:"The <b>database</b>", h:"Straight to the data?", correct:false,
+       no:`Far too deep, too soon. The database (<code>@strapi/database</code>) sits at the bottom of the stack.
+           Nothing reaches it until a controller and the Document Service have processed you. You'd be skipping every security layer.`},
+      {t:"A <b>controller</b> for articles", h:"The thing that handles the route?", correct:false,
+       no:`Not yet — a controller only runs <em>after</em> the server has accepted you, middleware has run, and the
+           router has matched your path to a handler. You can't arrive at a controller directly off the wire.`},
+    ]
+  },
+
+  /* 1 — STRAPI INSTANCE / CONTAINER -------------------------------------*/
+  {
+    layer:"boot",
+    eyebrow:"The application object",
+    title:"Who built this place?",
+    traveler:`Before you go further, understand the world you've entered. The whole server is one big object —
+      the <b>Strapi instance</b>. It's available everywhere as <code>global.strapi</code>, and it's the thing that
+      started the server, loaded the database connection, registered every plugin, and wired up the services you're about to meet.`,
+    engineer:`The runtime is the <b>Strapi class</b>, which <em>extends</em> a <b>Container</b> — a dependency-injection
+      service locator. Components register with <code>container.add(name, resolver)</code>; if the resolver is a function
+      it runs <em>lazily</em> on first <code>container.get(name)</code> and the result is cached. Shortcuts hang off it:
+      <code>strapi.service(uid)</code>, <code>strapi.controller(uid)</code>, <code>strapi.db</code>, <code>strapi.documents</code>.`,
+    tech:`<span class="t-label">how it boots</span>
+      Lifecycle stages run in order: <b>load()</b> → <b>register()</b> (plugins/APIs add themselves to the container)
+      → <b>bootstrap()</b> (runtime init, seeding) → <b>listen()</b>. After register+bootstrap, <code>strapi.isLoaded</code> is true.
+      <br><span class="file">packages/core/core/src/Strapi.ts</span>`,
+    question:"The server needs the article service mid-request. How does it get it?",
+    choices:[
+      {t:"<code>strapi.service(uid)</code> resolves it from the <b>container</b>", h:"DI lookup by unique id.", correct:true,
+       ok:`Exactly. The <code>Strapi</code> class extends <code>Container</code>. <code>strapi.service('api::article.article')</code>
+           is sugar for <code>this.get('services').get(uid)</code> — resolved lazily and cached. Same pattern for controllers,
+           content-types, and plugins.`},
+      {t:"It <code>require()</code>s the service file fresh each time", h:"Re-import on demand?", correct:false,
+       no:`No — that would bypass the whole point of the container. Services are registered once and resolved by UID through
+           dependency injection, then cached. Re-requiring would lose that single shared, configured instance.`},
+      {t:"Each request constructs its own new Strapi instance", h:"A fresh app per request?", correct:false,
+       no:`There is exactly one <code>global.strapi</code> for the process. Building a new instance per request would
+           re-load config, plugins and DB connections every time — impossibly expensive. You share the one instance.`},
+    ]
+  },
+
+  /* 2 — KOA SERVER -------------------------------------------------------*/
+  {
+    layer:"server",
+    eyebrow:"The HTTP layer",
+    title:"Through the Koa door",
+    traveler:`You're now inside the Koa server. Koa doesn't do much on its own — its real power is a
+      <b>pipeline of middleware</b> that each request flows through, one function handing off to the next.
+      Think of it as a series of checkpoints. You'll hit them in order before anyone looks at <em>which</em> article you want.`,
+    engineer:`<code>StrapiServer</code> wraps Koa's <code>app</code>. Routing is <b>tiered</b>: the Content API
+      (<code>/api</code>), the Admin API (<code>/admin</code>), and plugin routes (auto-prefixed with the plugin name,
+      e.g. <code>/users-permissions/...</code>). Your <code>/api</code> prefix marks you as Content API traffic —
+      that decides which auth strategy and permission set applies later.`,
+    tech:`<span class="t-label">request context</span>
+      Strapi tracks the active Koa <code>ctx</code> across async calls using <b>AsyncLocalStorage</b>, exposed as
+      <code>strapi.requestContext.get()</code>. That's how deep service code can reach "the current request" without
+      it being passed down through every function argument.`,
+    question:"You enter the pipeline. What runs first, before routing picks a handler?",
+    choices:[
+      {t:"<b>Global middleware</b>: CORS, security, body parsing, then auth", h:"Cross-cutting concerns first.", correct:true,
+       ok:`Correct. The middleware stack runs in order: CORS &amp; security → body parsing → session/auth (which populates
+           <code>ctx.state.user</code> and <code>ctx.state.ability</code>) → <b>then</b> routing matches you to a controller action.`},
+      {t:"The router immediately calls the article controller", h:"Skip straight to the handler?", correct:false,
+       no:`Routing happens, but not <em>first</em>. Middleware is cross-cutting: CORS, body parsing and authentication
+           all run before the router dispatches to a controller. Otherwise the controller would receive unparsed, unauthenticated requests.`},
+      {t:"GraphQL schema generation", h:"Is this even a GraphQL request?", correct:false,
+       no:`You're a REST request on <code>/api</code>. GraphQL is a separate plugin mounting a single <code>/graphql</code>
+           endpoint. It reuses the same auth strategies, but it isn't part of your REST path.`},
+    ]
+  },
+
+  /* 3 — MIDDLEWARE / AUTH STRATEGY --------------------------------------*/
+  {
+    layer:"mw",
+    eyebrow:"The middleware pipeline",
+    title:"Papers, please",
+    traveler:`At the authentication checkpoint, your <code>Authorization</code> header is inspected. Strapi pulls out
+      your token, figures out <em>who you are</em>, and attaches that identity to you for the rest of the journey.
+      If you had no token, you'd travel as the "Public" role instead — still allowed, but with fewer doors open to you.`,
+    engineer:`For Content API traffic the <b>users-permissions</b> plugin runs its JWT strategy. <code>authenticate</code>
+      extracts the token via <code>jwt.getToken(ctx)</code> and loads the associated user. Strapi 5 centralizes token
+      issuance/validation in a <b>SessionManager</b> with separate "origins" for Admin (<code>admin.auth.secret</code>)
+      and Content API (the U&amp;P JWT config).`,
+    tech:`<span class="t-label">what gets attached</span>
+      The strategy populates <b>ctx.state.user</b> (the authenticated user, or none → Public role) and an
+      <b>ability</b> built from that role's permissions. Default roles <code>Authenticated</code> and <code>Public</code>
+      are seeded at init.
+      <br><span class="file">packages/plugins/users-permissions/server/strategies/users-permissions.js</span>`,
+    question:"Your token is valid. What does the auth strategy build from your role's permissions?",
+    choices:[
+      {t:"A <b>CASL ability</b> describing what you <code>can</code> do", h:"An access-control object, checked later.", correct:true,
+       ok:`Yes. <code>strapi.contentAPI.permissions.engine.generateAbility(permissions)</code> produces a <b>CASL ability</b>.
+           It's stashed on the request and used at the next gate to check whether you <code>can</code> perform the requested action (scope).`},
+      {t:"A raw SQL <code>WHERE</code> clause", h:"Permissions as a query filter?", correct:false,
+       no:`Not at this layer. Permissions are modelled as a CASL ability — a structured can/cannot object — not SQL.
+           SQL only appears much deeper, in the database layer, and it's generated by Knex, not by the auth strategy.`},
+      {t:"Nothing — a valid token means full access", h:"Authenticated = allowed everything?", correct:false,
+       no:`Authentication (who you are) is not authorization (what you may do). Even a valid user is bound by their role's
+           permissions. The ability is exactly what encodes those limits, and it's checked before any controller runs.`},
+    ]
+  },
+
+  /* 4 — PERMISSIONS ENGINE / VERIFY -------------------------------------*/
+  {
+    layer:"auth",
+    eyebrow:"The permissions engine",
+    title:"Can this request do that?",
+    traveler:`Now the decision. You're asking to <em>read</em> an article. The engine checks your ability against the
+      specific action this route maps to. If your role is allowed, the gate opens and you continue to the controller.
+      If not, your journey ends here with a <code>403 Forbidden</code> — and you'd learn that the dead end <em>is</em> the lesson.`,
+    engineer:`The route's handler is associated with an action scope (e.g. <code>api::article.article.findOne</code>).
+      The strategy's <code>verify</code> step checks <code>ability.can(scope)</code>. Only routes flagged as
+      <code>content-api</code> are governed by the users-permissions engine; admin routes use the admin permission system instead.`,
+    tech:`<span class="t-label">verify()</span>
+      <code>verify(auth, config)</code> reads the required <b>scope</b> from the route config and asks the generated
+      ability whether it <code>can</code> perform it. Public role with no "find" permission on articles → denied.
+      <br><span class="file">.../strategies/users-permissions.js → verify()</span>`,
+    question:"The ability check passes. Where are you dispatched now?",
+    choices:[
+      {t:"To the matched <b>route's controller action</b>", h:"e.g. the article controller's findOne.", correct:true,
+       ok:`Correct. With authorization granted, the router hands you to the controller action bound to your route —
+           here, the article controller's <code>findOne</code>. Controllers are thin: they validate input and call services.`},
+      {t:"Back to the client with the data", h:"Done already?", correct:false,
+       no:`You don't have any data yet — you've only proven you're <em>allowed</em> to ask for it. The controller still
+           has to run, call the Document Service, and hit the database before there's anything to return.`},
+      {t:"Into a database transaction", h:"Straight to a trx?", correct:false,
+       no:`Transactions live in the database layer, opened far below you. A controller and the Document Service sit
+           between you and any transaction. You can't jump the queue.`},
+    ]
+  },
+
+  /* 5 — ROUTER → CONTROLLER ---------------------------------------------*/
+  {
+    layer:"route",
+    eyebrow:"Routing & controllers",
+    title:"The controller takes the wheel",
+    traveler:`You've reached the article controller's <code>findOne</code> action. Controllers in Strapi are deliberately
+      thin — they don't talk to the database directly. Their job is to read your parameters (the <code>abc123</code> id,
+      any query like <code>populate</code> or <code>locale</code>), make sure they're valid, and then call a service that
+      does the real work.`,
+    engineer:`A route is <code>{ method, path, handler }</code>; the handler points at a controller action. Before the
+      service is called, your input runs the Content API pipeline: <code>validateQuery</code> (filters/sort/populate against
+      the schema) and <code>validateInput</code>, plus <code>sanitizeQuery</code> to strip params you're not allowed to use.
+      The schema knows non-writable fields like <code>id</code>, <code>documentId</code>, timestamps.`,
+    tech:`<span class="t-label">validate &amp; sanitize</span>
+      <code>validateQuery</code> · <code>validateInput</code> · <code>sanitizeQuery</code> · <code>sanitizeOutput</code>
+      live in <span class="file">packages/core/utils/src</span>. These run around the service call to keep requests
+      schema-correct and prevent leaking private attributes.`,
+    question:"The controller needs the actual article. What does it call?",
+    choices:[
+      {t:"The <b>Document Service</b> — <code>strapi.documents('api::article.article')</code>", h:"The primary content API.", correct:true,
+       ok:`Right. In Strapi 5 the controller calls the <b>Document Service</b>, the primary interface for content. You ask
+           it for a <em>document</em> (by <code>documentId</code>), and it hides the messy details of drafts, published
+           versions and locales.`},
+      {t:"A hand-written SQL query", h:"Controller does SQL itself?", correct:false,
+       no:`Controllers never write SQL. They delegate to services. Reaching for raw SQL here would skip the Document
+           Service's draft/publish and i18n handling — and the sanitization that protects private fields.`},
+      {t:"<code>strapi.db.query()</code> directly", h:"The low-level query engine?", correct:false,
+       no:`Close, but that's the lower-level query-engine API. The modern, recommended path for content is the Document
+           Service, which sits <em>above</em> <code>strapi.db</code> and adds documents, drafts and locales. You'll meet the DB layer one stop deeper.`},
+    ]
+  },
+
+  /* 6 — DOCUMENT SERVICE -------------------------------------------------*/
+  {
+    layer:"doc",
+    eyebrow:"The Document Service",
+    title:"Documents, not rows",
+    traveler:`The Document Service is the brain of Strapi 5's content API. You asked for article <code>abc123</code> — but
+      "an article" might exist as a draft <em>and</em> a published version, and in several languages. The Document Service
+      figures out which actual version you mean and assembles it. To you it's just "the document"; underneath it's juggling versions.`,
+    engineer:`A <b>document</b> is identified by <code>documentId</code> (a CUID), not the row <code>id</code>. One document
+      groups its draft/published versions and locales. With Draft &amp; Publish enabled, a <code>publishedAt</code> attribute
+      distinguishes states; i18n uses the <code>locale</code> attribute. The service resolves which underlying rows your
+      request targets, then calls the database layer.`,
+    tech:`<span class="t-label">why documentId exists</span>
+      The V4→V5 migration <span class="file">5.0.0-02-document-id.ts</span> added a <code>document_id</code> column and
+      generated CUIDs so multiple rows (draft/published × locales) can share one logical document. Reserved fields:
+      <code>id</code>, <code>documentId</code>, <code>publishedAt</code>, <code>locale</code>, <code>status</code>.`,
+    question:"To actually fetch rows, what does the Document Service rely on underneath?",
+    choices:[
+      {t:"The <b>database layer</b> (<code>@strapi/database</code>) built on <b>Knex</b>", h:"The query builder + metadata registry.", correct:true,
+       ok:`Yes. The Document Service resolves <em>which</em> rows you need, then the <code>@strapi/database</code> layer —
+           a Knex-based abstraction with a metadata registry mapping UIDs to tables — runs the real SQL across whichever engine you configured.`},
+      {t:"It reads JSON files from disk", h:"Content stored as flat files?", correct:false,
+       no:`Strapi content lives in a real SQL database (Postgres, MySQL/MariaDB, or SQLite), not flat files. The Document
+           Service goes through <code>@strapi/database</code> to query it.`},
+      {t:"It calls the Koa server again", h:"Loop back up to HTTP?", correct:false,
+       no:`No loop — you only travel downward toward the data. Re-entering the HTTP layer from inside a service would be
+           circular. Below the Document Service is the database, and that's where you head.`},
+    ]
+  },
+
+  /* 7 — DATABASE LAYER ---------------------------------------------------*/
+  {
+    layer:"db",
+    eyebrow:"The database layer",
+    title:"The bottom of the stack",
+    traveler:`This is as deep as you go. The database layer translates "give me article abc123" into real SQL and runs it
+      against the configured engine. If this were a write, it would wrap the work in a <b>transaction</b> so that either
+      everything succeeds or nothing changes. You're a read, so you grab the row and turn around.`,
+    engineer:`<code>@strapi/database</code> wraps <b>Knex 3</b> for queries/schema and <b>Umzug</b> for migrations.
+      A <b>metadata registry</b> (<code>db.metadata</code>) maps UIDs like <code>api::article.article</code> to table and
+      column definitions. Transactions are tracked with <b>AsyncLocalStorage</b> via <code>transactionCtx</code> —
+      <code>run(trx, cb)</code>, <code>commit</code>/<code>rollback</code>, and <code>onCommit</code>/<code>onRollback</code> hooks.`,
+    tech:`<span class="t-label">engines &amp; tooling</span>
+      Knex clients: Postgres (<code>pg</code>), MySQL/MariaDB (<code>mysql2</code>), SQLite (<code>better-sqlite3</code>).
+      Migrations via Umzug include internal ones (the documentId migration) and your own.
+      <br><span class="file">packages/core/database/src/transaction-context.ts</span>`,
+    question:"The row comes back. Before it reaches the client, what must still happen?",
+    choices:[
+      {t:"<b>sanitizeOutput</b> strips private fields, then the response is built", h:"Remove passwords/private attrs.", correct:true,
+       ok:`Correct. Raw rows can contain private attributes (password hashes, internal fields). <code>sanitizeOutput</code>
+           removes anything you're not allowed to see based on your auth context, and only then is the JSON response assembled.`},
+      {t:"Nothing — return the raw database row as-is", h:"Ship it untouched?", correct:false,
+       no:`Dangerous. Raw rows may hold private fields the schema marks as hidden. Strapi runs <code>sanitizeOutput</code>
+           precisely so private attributes never leak to the client. Skipping it would be a data-exposure bug.`},
+      {t:"Re-run the permission check from scratch", h:"Authorize again?", correct:false,
+       no:`Authorization already happened at the permissions gate on the way in. The remaining concern on the way out is
+           <em>shaping</em> the data safely — sanitizing output — not re-authorizing.`},
+    ]
+  },
+
+  /* 8 — RESPONSE / EXIT --------------------------------------------------*/
+  {
+    layer:"out",
+    eyebrow:"The return path",
+    title:"Back out into the light",
+    traveler:`Your sanitized article is wrapped into a JSON response and travels back up through the same Koa pipeline you
+      came in by, out the socket, and home to the client as <code>200 OK</code>. You've crossed the entire Strapi runtime —
+      server, middleware, permissions, controller, Document Service, and database — and returned. That's the whole trip.`,
+    engineer:`The controller returns the sanitized payload; Koa serializes it and writes the HTTP response back through the
+      middleware stack. Cross-cutting middleware can still touch the response on the way out (e.g. headers). The
+      <code>AsyncLocalStorage</code> request context is torn down as the request completes.`,
+    pkt:`<span class="c"># the response, on the wire</span>\nHTTP/1.1 <span class="v">200 OK</span>\n<span class="k">Content-Type</span>: <span class="v">application/json</span>\n\n{ "data": { "id": 7, "documentId": "<span class="v">abc123</span>", "title": "..." } }`,
+    question:"One last thing — what travelled the whole way with you to make this safe and correct?",
+    choices:[
+      {t:"Your <b>auth context</b> (user + ability) and the <b>schema</b>", h:"Identity in, schema shapes data out.", correct:true,
+       ok:`That's the through-line. Your identity and CASL ability gated entry; the content-type <b>schema</b> drove
+           validation on the way in and sanitization on the way out. Identity + schema are what make a Strapi request both
+           authorized and correctly shaped. Trace complete.`},
+      {t:"A persistent open database connection you held the entire time", h:"One long-held connection?", correct:false,
+       no:`Not quite — the DB layer manages connections (and transactions for writes) at the bottom; you didn't carry one
+           the whole way. What followed you end-to-end was your auth context and the schema that shapes the data.`},
+      {t:"Nothing in particular — each layer was independent", h:"No shared thread?", correct:false,
+       no:`There absolutely was a thread: your authenticated identity/ability and the content-type schema were referenced
+           across layers — auth at the gate, schema for validate/sanitize. That continuity is the point of the architecture.`},
+    ]
+  },
+];
+
+/* =========================================================================
+   STATE
+   ========================================================================= */
+const state = { mode:null, idx:0, correct:0, wrong:0, answeredThisStop:false, path:[] };
+
+const $ = s => document.querySelector(s);
+const el = (t,c) => { const e=document.createElement(t); if(c) e.className=c; return e; };
+
+/* ---- screens ---- */
+function show(screen){
+  ["start","game","finish-screen"].forEach(id=>$("#"+id).classList.add("hidden"));
+  $("#"+screen).classList.remove("hidden");
+}
+
+/* ---- map ---- */
+function renderMap(){
+  const stack = $("#stack"); stack.innerHTML="";
+  const activeLayer = STOPS[state.idx] ? STOPS[state.idx].layer : null;
+  const reached = state.idx; // layers before current index are visited
+  LAYERS.forEach((L,i)=>{
+    const row = el("div","layer");
+    if(i < reached) row.classList.add("visited");
+    if(L.id===activeLayer){ row.classList.add("active"); row.classList.add("visited"); }
+    row.innerHTML = `<span class="lz">${String(i).padStart(2,"0")}</span>
+      <span class="ld"></span>
+      <span class="ln">${L.name}<span class="lsub">${L.sub}</span></span>`;
+    stack.appendChild(row);
+  });
+}
+
+/* ---- hud / progress ---- */
+function renderHud(){
+  $("#hud-mode").textContent = state.mode==="engineer"?"Engineer":"Traveler";
+  $("#hud-depth").textContent = Math.min(state.idx, STOPS.length-1);
+  const total = state.correct + state.wrong;
+  const acc = total===0 ? 100 : Math.round(state.correct/total*100);
+  $("#hud-acc").textContent = acc + "%";
+
+  const pct = Math.round(state.idx / STOPS.length * 100);
+  $("#pct").textContent = pct + "%";
+  $("#bar").style.width = pct + "%";
+  $("#sc-correct").textContent = state.correct;
+  $("#sc-wrong").textContent = state.wrong;
+}
+
+/* ---- render a stop ---- */
+function renderStop(){
+  renderMap(); renderHud();
+  const s = STOPS[state.idx];
+  const body = $("#stop-body");
+  body.innerHTML="";
+  state.answeredThisStop=false;
+
+  // breadcrumb
+  const layer = LAYERS.find(l=>l.id===s.layer);
+  $("#crumb").innerHTML = `~/strapi · <span class="seg">${layer.name.toLowerCase().replace(/[^a-z]+/g,"-")}</span>`;
+  $("#subline").textContent = `GET /api/articles/abc123 · ${layer.name}`;
+
+  const eyebrow = el("div","stop-eyebrow");
+  eyebrow.innerHTML = `<span class="num">stop ${String(state.idx+1).padStart(2,"0")} / ${String(STOPS.length).padStart(2,"0")}</span>
+    <span class="layer-tag">${layer.name}</span>`;
+  body.appendChild(eyebrow);
+
+  const title = el("h2","stop-title"); title.textContent = s.title; body.appendChild(title);
+
+  const narr = el("p","narr");
+  narr.innerHTML = state.mode==="engineer" ? s.engineer : s.traveler;
+  body.appendChild(narr);
+
+  // packet block (shown when present)
+  if(s.pkt){ const p=el("div","pkt"); p.innerHTML=s.pkt; body.appendChild(p); }
+
+  // technical aside — always rendered, but it's the meat of Engineer mode
+  if(s.tech && (state.mode==="engineer")){ const t=el("div","tech"); t.innerHTML=s.tech; body.appendChild(t); }
+  // In traveler mode, show tech only as an optional collapsed-feeling hint-free extra? Keep clean: skip.
+
+  // question
+  const ql = el("div","prompt-label"); ql.textContent = "choose your next move";
+  body.appendChild(ql);
+
+  const wrap = el("div","choices");
+  // stable display order; shuffle lightly so correct isn't always first
+  const order = shuffle([...s.choices.keys()]);
+  order.forEach((ci,n)=>{
+    const c = s.choices[ci];
+    const b = el("button","choice");
+    b.setAttribute("data-correct", c.correct ? "1":"0");
+    b.innerHTML = `<span class="key">${String.fromCharCode(65+n)}</span>
+      <span class="ctext"><b>${c.t}</b>${c.h?`<span class="hint">${c.h}</span>`:""}</span>`;
+    b.addEventListener("click",()=>onChoose(b,c));
+    wrap.appendChild(b);
+  });
+  body.appendChild(wrap);
+
+  // verdict mount + nav mount
+  const vmount = el("div"); vmount.id="vmount"; body.appendChild(vmount);
+}
+
+function onChoose(btn,choice){
+  const s = STOPS[state.idx];
+  const buttons = [...document.querySelectorAll(".choice")];
+
+  if(choice.correct){
+    if(!state.answeredThisStop){ state.correct++; }
+    state.answeredThisStop=true;
+    btn.classList.add("correct");
+    buttons.forEach(b=>b.disabled=true);
+    state.path.push({title:s.title, layer:s.layer});
+    showVerdict(true, choice.ok);
+    renderHud();
+  } else {
+    // wrong: count once-ish (each distinct wrong click counts), teach, allow retry
+    state.wrong++;
+    state.answeredThisStop=true;  // accuracy already dinged
+    btn.classList.add("wrong");
+    btn.disabled=true;
+    showVerdict(false, choice.no);
+    renderHud();
+  }
+}
+
+function showVerdict(ok, text){
+  const mount = $("#vmount");
+  // clear any old verdict (for repeated wrong tries, stack newest)
+  const v = el("div","verdict "+(ok?"ok":"no"));
+  v.innerHTML = `<div class="v-head">${ok?"path confirmed · advancing":"dead end · this is the lesson"}</div><p>${text}</p>`;
+  // remove previous nav if present
+  const oldNav = mount.querySelector(".nav-row"); if(oldNav) oldNav.remove();
+  // replace previous verdict
+  const prev = mount.querySelector(".verdict"); if(prev) prev.remove();
+  mount.appendChild(v);
+
+  if(ok){
+    const nav = el("div","nav-row");
+    const next = el("button","btn go");
+    const last = state.idx >= STOPS.length-1;
+    next.textContent = last ? "deliver response →" : "continue the trace →";
+    next.addEventListener("click", advance);
+    nav.appendChild(next);
+    mount.appendChild(nav);
+    next.focus();
+  } else {
+    const nav = el("div","nav-row");
+    const retry = el("button","btn");
+    retry.textContent = "try another path";
+    retry.addEventListener("click",()=>{ v.remove(); nav.remove(); });
+    nav.appendChild(retry);
+    mount.appendChild(nav);
+  }
+}
+
+function advance(){
+  state.idx++;
+  if(state.idx >= STOPS.length){ finish(); return; }
+  renderStop();
+  window.scrollTo({top:0,behavior:"smooth"});
+}
+
+/* ---- finish ---- */
+function finish(){
+  // mark all layers visited
+  state.idx = STOPS.length;
+  renderHud();
+  show("finish-screen");
+
+  const total = state.correct + state.wrong;
+  const acc = total===0?100:Math.round(state.correct/total*100);
+  let status, title, summary;
+  if(state.wrong===0){
+    status="● 200 OK · clean trace, zero wrong turns";
+    title="Flawless trace.";
+    summary=`You routed yourself through all nine layers of the Strapi runtime without a single wrong turn. You clearly understand how a request actually moves: in through Koa and the middleware pipeline, past the CASL permissions gate, into a thin controller, down through the Document Service to the Knex-backed database, and back out sanitized.`;
+  } else if(acc>=60){
+    status="● 200 OK · response delivered";
+    title="You made it back out.";
+    summary=`You completed the full trace through ${STOPS.length} layers with ${acc}% accuracy. The wrong turns were the useful part — each dead end maps to a real architectural rule (no SQL in controllers, auth before routing, sanitize before responding). Run it again in the other mode to lock it in.`;
+  } else {
+    status="● 200 OK · delivered, but you wandered";
+    title="Delivered — the hard way.";
+    summary=`You reached the client, but took ${state.wrong} wrong turns (${acc}% accuracy). That's fine for a first pass: the dead ends are where the architecture actually lives. Try Engineer mode (or Traveler, if you were in Engineer) to see the same path from the other angle.`;
+  }
+  $("#finish-status").textContent = status;
+  $("#finish-title").textContent = title;
+  $("#finish-summary").textContent = summary;
+
+  // recap of the real layers, in order
+  const recap = $("#recap"); recap.innerHTML="";
+  const RECAP = [
+    ["Koa server","StrapiServer wraps Koa; binds :1337; tiered routes (/api, /admin, plugins)."],
+    ["Strapi container","global.strapi extends Container — lazy, cached dependency injection by UID."],
+    ["Middleware pipeline","CORS → body → auth run before routing; auth fills ctx.state.user + ability."],
+    ["Permissions engine","users-permissions builds a CASL ability; verify() checks ability.can(scope)."],
+    ["Controller","Thin: validates/sanitizes input, then calls a service — never raw SQL."],
+    ["Document Service","strapi.documents() works in documents (documentId/CUID), drafts, and locales."],
+    ["Database layer","@strapi/database on Knex 3; Umzug migrations; transactions via AsyncLocalStorage."],
+    ["Sanitize → response","sanitizeOutput strips private fields; Koa serializes the 200 back out."],
+  ];
+  RECAP.forEach((r,i)=>{
+    const row = el("div","r-row");
+    row.innerHTML = `<span class="rn">${String(i+1).padStart(2,"0")}</span>
+      <span class="rt"><b>${r[0]}</b><span>${r[1]}</span></span>`;
+    recap.appendChild(row);
+  });
+}
+
+/* ---- utils ---- */
+function shuffle(a){ for(let i=a.length-1;i>0;i--){ const j=Math.floor(Math.random()*(i+1)); [a[i],a[j]]=[a[j],a[i]]; } return a; }
+
+/* ---- start / restart ---- */
+function startGame(mode){
+  state.mode=mode; state.idx=0; state.correct=0; state.wrong=0; state.path=[];
+  $("#restart").style.display="inline-block";
+  show("game");
+  renderStop();
+  window.scrollTo({top:0,behavior:"smooth"});
+}
+
+$("#mode-traveler").addEventListener("click",()=>startGame("traveler"));
+$("#mode-engineer").addEventListener("click",()=>startGame("engineer"));
+$("#restart").addEventListener("click",()=>{ show("start"); $("#restart").style.display="none"; $("#subline").textContent="GET /api/articles/abc123 · awaiting trace"; });
+$("#finish-replay").addEventListener("click",()=>startGame(state.mode));
+$("#finish-switch").addEventListener("click",()=>startGame(state.mode==="engineer"?"traveler":"engineer"));
+
+/* keyboard: A/B/C to choose, Enter to advance */
+document.addEventListener("keydown",e=>{
+  if($("#game").classList.contains("hidden")) return;
+  const k=e.key.toUpperCase();
+  if(["A","B","C","D"].includes(k)){
+    const idx=k.charCodeAt(0)-65;
+    const btns=[...document.querySelectorAll(".choice")].filter(b=>!b.disabled);
+    const all=[...document.querySelectorAll(".choice")];
+    if(all[idx] && !all[idx].disabled){ all[idx].click(); }
+  }
+  if(e.key==="Enter"){
+    const go=document.querySelector("#vmount .btn.go"); if(go) go.click();
+  }
+});
+</script>
+</body>
+</html>
